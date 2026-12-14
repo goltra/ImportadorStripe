@@ -180,8 +180,10 @@ class InvoiceParser
             $errors[] = ['message' => 'No se ha podido cargar el producto desde stripe', 'data' => $stripeLine];
         }
 
-        $unitAmount = $stripeLine->amount / 100;
+        $unitAmount = self::getLineGrossAmount($stripeLine) / 100;
+        $lineDiscountPercent = self::getLineDiscountPercent($stripeLine, $stripeInvoice);
         Logger::log('Precio antes de impuestos ' . $unitAmount);
+        Logger::log('Descuento de línea: ' . $lineDiscountPercent . '%');
 
         if ($tax !== null && $fsCustomer->regimeniva === 'Exento') {
             if (method_exists($tax, 'load')) {
@@ -217,6 +219,7 @@ class InvoiceParser
             'recargo' => $tax->recargo,
             'unit_amount' => $unitAmount,
             'quantity' => $stripeLine->quantity,
+            'dtopor' => $lineDiscountPercent,
             'fs_product_id' => $fsProductId,
             'amount' => $lineAmount,
             'description' => $description,
@@ -225,20 +228,173 @@ class InvoiceParser
         ];
     }
 
-    private static function calculateDiscount($stripeInvoice): float
+    /**
+     * Devuelve el importe bruto de la línea, antes de descuentos.
+     *
+     * En las API nuevas existe line.subtotal y ya es el bruto. En la 2020-08-27 que fija el
+     * plugin no existe, y line.amount viene después de aplicar los descuentos de línea.
+     */
+    private static function getLineGrossAmount($line): float
     {
-        if (!isset($stripeInvoice->total_discount_amounts, $stripeInvoice->subtotal) || count($stripeInvoice->total_discount_amounts) === 0) {
-            Logger::log('No hay descuentos o no hay subtotal en la factura.');
+        if (isset($line->subtotal)) {
+            return (float)$line->subtotal;
+        }
+
+        $discountAmount = 0;
+        foreach ((array)($line->discount_amounts ?? []) as $discountAmountItem) {
+            $discountAmount += (float)$discountAmountItem->amount;
+        }
+
+        return (float)$line->amount + $discountAmount;
+    }
+
+    /**
+     * Devuelve el porcentaje del cupón si viene expandido y es uno solo.
+     */
+    private static function getExpandedDiscountPercent($discounts): ?float
+    {
+        $discounts = (array)($discounts ?? []);
+        if (count($discounts) !== 1) {
+            return null;
+        }
+
+        $discount = reset($discounts);
+        if (!is_object($discount) || !isset($discount->coupon->percent_off)) {
+            return null;
+        }
+
+        return (float)$discount->coupon->percent_off;
+    }
+
+    private static function getDiscountId($discount): ?string
+    {
+        if (is_object($discount) && isset($discount->id)) {
+            return (string)$discount->id;
+        }
+
+        return is_string($discount) ? $discount : null;
+    }
+
+    private static function getDiscountIds($discounts): array
+    {
+        $ids = [];
+        foreach ((array)($discounts ?? []) as $discount) {
+            $id = self::getDiscountId($discount);
+            if ($id !== null && $id !== '') {
+                $ids[] = $id;
+            }
+        }
+
+        return $ids;
+    }
+
+    private static function getInvoiceDiscountIds($stripeInvoice): array
+    {
+        if (!is_object($stripeInvoice)) {
+            return [];
+        }
+
+        $ids = self::getDiscountIds($stripeInvoice->discounts ?? []);
+        $discountId = self::getDiscountId($stripeInvoice->discount ?? null);
+        if ($discountId !== null && $discountId !== '' && !in_array($discountId, $ids, true)) {
+            $ids[] = $discountId;
+        }
+
+        return $ids;
+    }
+
+    /**
+     * Importe de descuento que corresponde a la línea (cupón de producto).
+     *
+     * line.discount_amounts incluye también la parte asignada a la línea de los descuentos
+     * de factura/suscripción, así que hay que clasificar cada importe por el ID de su
+     * descuento: los IDs de invoice.discounts son de factura, los de line.discounts de línea.
+     */
+    private static function getLineDiscountAmount($line, $stripeInvoice = null): float
+    {
+        $lineDiscountIds = self::getDiscountIds($line->discounts ?? []);
+        $invoiceDiscountIds = self::getInvoiceDiscountIds($stripeInvoice);
+
+        $discountAmount = 0;
+        foreach ((array)($line->discount_amounts ?? []) as $discountAmountItem) {
+            $discountId = self::getDiscountId($discountAmountItem->discount ?? null);
+            $isLineDiscount = $discountId !== null
+                && in_array($discountId, $lineDiscountIds, true)
+                && !in_array($discountId, $invoiceDiscountIds, true);
+
+            // Sin información de origen (ni en línea ni en factura) se mantiene el criterio anterior.
+            if ($discountId === null || ($lineDiscountIds === [] && $invoiceDiscountIds === [])) {
+                $isLineDiscount = true;
+            }
+
+            if ($isLineDiscount) {
+                $discountAmount += (float)$discountAmountItem->amount;
+            }
+        }
+
+        return $discountAmount;
+    }
+
+    /**
+     * Descuento que corresponde a la línea (cupón de producto).
+     */
+    private static function getLineDiscountPercent($line, $stripeInvoice = null): float
+    {
+        $discountAmount = self::getLineDiscountAmount($line, $stripeInvoice);
+        if ($discountAmount <= 0) {
             return 0.0;
         }
 
-        $discount = 0;
-        foreach ($stripeInvoice->total_discount_amounts as $discountAmount) {
-            $discount += round($discountAmount->amount / $stripeInvoice->subtotal * 100, 2, PHP_ROUND_HALF_UP);
+        $percent = self::getExpandedDiscountPercent($line->discounts ?? []);
+        if ($percent !== null) {
+            return $percent;
         }
 
-        Logger::log('Se aplica un descuento de ' . $discount);
+        $gross = self::getLineGrossAmount($line);
+        return $gross > 0 ? round($discountAmount / $gross * 100, 2, PHP_ROUND_HALF_UP) : 0.0;
+    }
 
-        return (float)$discount;
+    /**
+     * Descuento que corresponde a la factura (cupón de suscripción).
+     *
+     * total_discount_amounts es el total agregado, así que se le resta la parte que ya se
+     * aplica en las líneas para no descontarla dos veces.
+     */
+    private static function calculateDiscount($stripeInvoice): float
+    {
+        $totalDiscount = 0;
+        foreach ((array)($stripeInvoice->total_discount_amounts ?? []) as $discount) {
+            $totalDiscount += (float)$discount->amount;
+        }
+
+        if ($totalDiscount <= 0) {
+            Logger::log('No hay descuentos en la factura.');
+            return 0.0;
+        }
+
+        $lineDiscount = 0;
+        $grossTotal = 0;
+        foreach ($stripeInvoice->lines->data ?? [] as $line) {
+            $grossTotal += self::getLineGrossAmount($line);
+            $lineDiscount += self::getLineDiscountAmount($line, $stripeInvoice);
+        }
+
+        $invoiceDiscount = $totalDiscount - $lineDiscount;
+        // El descuento de factura se aplica después de los descuentos de línea.
+        $invoiceBase = $grossTotal - $lineDiscount;
+        if ($invoiceDiscount <= 0 || $invoiceBase <= 0) {
+            return 0.0;
+        }
+
+        $percent = self::getExpandedDiscountPercent($stripeInvoice->discounts ?? []);
+        if ($percent === null && is_object($stripeInvoice->discount ?? null)) {
+            $percent = self::getExpandedDiscountPercent([$stripeInvoice->discount]);
+        }
+        if ($percent === null) {
+            $percent = round($invoiceDiscount / $invoiceBase * 100, 2, PHP_ROUND_HALF_UP);
+        }
+
+        Logger::log('Se aplica un descuento de factura de ' . $percent . '%');
+        return (float)$percent;
     }
 }

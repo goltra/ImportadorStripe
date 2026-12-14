@@ -164,6 +164,7 @@ class FsInvoiceBuilder
         $line->idproducto = $invoiceLine['fs_product_id'];
         $line->referencia = $producto->referencia;
         $line->cantidad = $invoiceLine['quantity'];
+        $line->dtopor = $invoiceLine['dtopor'] ?? 0;
         $line->pvpunitario = $invoiceLine['unit_amount'];
         $line->pvptotal = $invoiceLine['amount'];
 

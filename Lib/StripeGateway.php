@@ -89,15 +89,16 @@ class StripeGateway
         Stripe::$apiVersion = self::API_VERSION;
 
         $invoice = $this->client()->invoices->retrieve($id, [
-            'expand' => ['lines.data.price.product'],
+            'expand' => ['discount.coupon', 'discounts.coupon'],
         ]);
 
         // Stripe solo embebe la primera página de líneas (10 por defecto). Recuperamos todas
         // paginando el endpoint de líneas, conservando el expand del producto en cada página.
+        // También expandimos los descuentos de línea para poder leer su coupon.percent_off.
         $lines = [];
         $collection = $this->client()->invoices->allLines($id, [
             'limit' => 100,
-            'expand' => ['data.price.product'],
+            'expand' => ['data.price.product', 'data.discounts.coupon'],
         ]);
 
         foreach ($collection->autoPagingIterator() as $line) {
